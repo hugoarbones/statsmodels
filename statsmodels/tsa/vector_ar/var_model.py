@@ -17,7 +17,7 @@ import warnings
 
 import numpy as np
 import pandas as pd
-from scipy import stats
+from scipy import linalg, stats
 
 import statsmodels.base.wrapper as wrap
 from statsmodels.graphics.utils import _import_mpl
@@ -40,7 +40,7 @@ from statsmodels.tsa.base.tsa_model import (
     TimeSeriesResultsWrapper,
 )
 import statsmodels.tsa.tsatools as tsa
-from statsmodels.tsa.tsatools import duplication_matrix, unvec, vec
+from statsmodels.tsa.tsatools import duplication_matrix, vec
 from statsmodels.tsa.vector_ar import output, plotting, util
 from statsmodels.tsa.vector_ar.hypothesis_test_results import (
     CausalityTestResults,
@@ -181,6 +181,12 @@ def _var_acf(coefs, sig_u):
     coefs : ndarray (p x k x k)
     sig_u : ndarray (k x k)
 
+    Raises
+    ------
+    numpy.linalg.LinAlgError
+        If two eigenvalues of the companion matrix multiply to one, for
+        example with a unit root.
+
     Notes
     -----
     Lütkepohl (2005) p.29
@@ -189,14 +195,29 @@ def _var_acf(coefs, sig_u):
     assert k == k2
 
     A = util.comp_matrix(coefs)
+    # The equation below has a unique solution only if no two eigenvalues of A
+    # multiply to one (a unit root, a root at -1, or a reciprocal pair).
+    # Check it here, because scipy's solver returns a perturbed solution with a
+    # warning where the Kronecker solve used before raised LinAlgError.
+    eigs = np.linalg.eigvals(A)
+    gap = np.min(np.abs(1 - np.multiply.outer(eigs, eigs)))
+    if gap <= k * p * np.finfo(np.float64).eps:
+        raise np.linalg.LinAlgError(
+            "The VAR process is not stationary: two eigenvalues of its "
+            "companion matrix multiply to one, so the autocovariances do not "
+            "exist."
+        )
+
     # construct VAR(1) noise covariance
     SigU = np.zeros((k * p, k * p))
     SigU[:k, :k] = sig_u
 
-    # vec(ACF) = (I_(kp)^2 - kron(A, A))^-1 vec(Sigma_U)
-    vecACF = np.linalg.solve(np.eye((k * p) ** 2) - np.kron(A, A), vec(SigU))
-
-    acf = unvec(vecACF)
+    # vec(ACF) = (I_(kp)^2 - kron(A, A))^-1 vec(Sigma_U), i.e. ACF is the
+    # solution of the discrete Lyapunov (Stein) equation ACF - A ACF A' = Sigma_U.
+    # Solving it directly costs O((kp)^3) time and O((kp)^2) memory instead of
+    # the O((kp)^6) time and O((kp)^4) memory of the Kronecker system; for
+    # small systems scipy falls back to the Kronecker solve itself.
+    acf = linalg.solve_discrete_lyapunov(A, SigU)
     acf = [acf[:k, k * i : k * (i + 1)] for i in range(p)]
     acf = np.array(acf)
 

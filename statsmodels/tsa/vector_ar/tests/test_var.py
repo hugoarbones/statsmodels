@@ -3519,3 +3519,84 @@ def test_forecast_cov_auto_unsupported_deprecated(trend, k_exog, const_first):
         [sigma, a1 @ sigma @ a1.T, phi2 @ sigma @ phi2.T], axis=0
     )
     assert_allclose(fc_cov, mse, rtol=1e-10)
+
+
+@pytest.mark.parametrize("k, p", [(2, 1), (3, 2), (4, 3), (6, 4)])
+def test_var_acf_matches_kronecker_solution(k, p):
+    # The ACF must solve vec(ACF) = (I - kron(A, A))^-1 vec(Sigma_U)
+    # (Lutkepohl 2005, p. 29). kp = 2 and 6 use scipy's direct (Kronecker)
+    # method, kp = 12 and 24 its bilinear transformation (kp >= 10).
+    from statsmodels.tsa.vector_ar.util import comp_matrix
+    from statsmodels.tsa.vector_ar.var_model import _var_acf
+
+    rs = np.random.default_rng(12345 + 10 * k + p)
+    coefs = rs.standard_normal((p, k, k))
+    # Scale lag i by (0.9 / r)^i so the companion matrix has spectral radius 0.9
+    radius = np.max(np.abs(np.linalg.eigvals(comp_matrix(coefs))))
+    coefs *= (0.9 / radius) ** np.arange(1, p + 1)[:, None, None]
+    a = comp_matrix(coefs)
+    assert np.max(np.abs(np.linalg.eigvals(a))) < 1
+    root = rs.standard_normal((k, k))
+    sig_u = root @ root.T + k * np.eye(k)
+
+    sig = np.zeros((k * p, k * p))
+    sig[:k, :k] = sig_u
+    kp = k * p
+    vec_acf = np.linalg.solve(np.eye(kp**2) - np.kron(a, a), sig.ravel(order="F"))
+    gamma = vec_acf.reshape((kp, kp), order="F")
+    expected = np.array([gamma[:k, k * i : k * (i + 1)] for i in range(p)])
+
+    # atol: off-diagonal autocovariances at high lags can be near zero
+    assert_allclose(_var_acf(coefs, sig_u), expected, rtol=1e-8, atol=1e-10)
+
+
+@pytest.mark.parametrize("k, p", [(2, 2), (4, 3)])
+@pytest.mark.parametrize("root", [1.0, -1.0])
+def test_var_acf_unit_root_raises(k, p, root):
+    # kp = 4 and 12: below and above kp = 10, where scipy's Lyapunov solver
+    # switches from the Kronecker solve to a bilinear transformation
+    coefs = np.zeros((p, k, k))
+    coefs[0] = root * np.eye(k)
+    proc = VARProcess(coefs, None, np.eye(k))
+    with pytest.raises(np.linalg.LinAlgError, match="not stationary"):
+        proc.acf()
+
+
+@pytest.mark.parametrize("k, p", [(2, 2), (4, 3)])
+def test_var_acf_near_unit_root(k, p):
+    # x_t = phi x_{t-1} + u_t with Var(u_t) = I has autocovariances
+    # Gamma_h = phi^h I / (1 - phi^2); phi close to one is still stationary
+    phi = 0.9999
+    coefs = np.zeros((p, k, k))
+    coefs[0] = phi * np.eye(k)
+    acf = VARProcess(coefs, None, np.eye(k)).acf(nlags=p - 1)
+    expected = np.array([phi**h * np.eye(k) for h in range(p)]) / (1 - phi**2)
+    # the solve loses about log10(1 / (1 - phi^2)) ~ 3.7 digits
+    assert_allclose(acf, expected, rtol=1e-9)
+
+
+def test_var_acf_memory():
+    # the ACF does not allocate the (kp)^2 x (kp)^2 Kronecker system
+    import tracemalloc
+
+    from statsmodels.tsa.vector_ar.var_model import _var_acf
+
+    k, p = 10, 6
+    rng = np.random.default_rng(20261218)
+    coefs = 0.05 * rng.standard_normal((p, k, k))
+    kron_nbytes = 8 * (k * p) ** 4
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    try:
+        # tracing may already be on, so measure relative to the memory traced
+        # before the call
+        tracemalloc.reset_peak()
+        baseline = tracemalloc.get_traced_memory()[0]
+        _var_acf(coefs, np.eye(k))
+        peak = tracemalloc.get_traced_memory()[1] - baseline
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+    assert peak < 0.05 * kron_nbytes
